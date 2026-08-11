@@ -1,0 +1,122 @@
+道路车辆加速度参数补丁（当前 SOVIET64.exe 构建）
+==================================================
+
+文件：
+  vehicle_acceleration_patcher.py
+  vehicle_acceleration_config.json
+
+补丁允许独立设置：
+
+  effective_power_multiplier
+      道路机动车的有效功率倍率。
+      原版：3.2
+      越大，加速度越高。
+
+  minimum_power_per_ton
+      每吨重量的保底功率系数。
+      原版：0.025
+      正常有动力车辆通常不会触发这一保底值；它主要防止功率为零或极低时
+      公式失效。为了避免除零，该值必须大于 0。
+
+核心公式
+--------
+
+  usable_power = max(
+      总重量 * minimum_power_per_ton,
+      总功率 * effective_power_multiplier
+  )
+
+  T100 = 27.700001 / sqrt(usable_power / (5 * 总重量))
+  加速度 = 100 / T100  km/h/s
+
+普通道路机动车未触发保底值时：
+
+  加速度 ∝ sqrt(effective_power_multiplier * 功率 / 重量)
+
+因此，把 effective_power_multiplier 从 3.2 改为 12.8（扩大 4 倍），
+加速度大约扩大 2 倍，而不是 4 倍。
+
+安全设计
+--------
+
+脚本不会直接修改全局共享的 3.2 和 0.025。它只把以下两个公式读取点：
+
+  SOVIET64.exe+0x698B7E
+  SOVIET64.exe+0x698B89
+
+重定向到专用常量：
+
+  0x140991C74  effective_power_multiplier
+  0x140991C78  minimum_power_per_ton
+
+这两个槽位位于道路油耗专用常量和道路速度专用常量之间，不与现有补丁
+占用区域重叠。
+
+使用方法
+--------
+
+1. 完全退出游戏。
+
+2. 把以下三个文件放入游戏根目录：
+
+   vehicle_acceleration_patcher.py
+   vehicle_acceleration_config.json
+   车辆加速度补丁使用说明.txt
+
+3. 编辑 vehicle_acceleration_config.json。
+
+4. 在游戏根目录打开 PowerShell 或 CMD。
+
+查看当前状态：
+
+  python vehicle_acceleration_patcher.py --status
+
+只演算并检查，不写入：
+
+  python vehicle_acceleration_patcher.py --dry-run
+
+创建备份并应用：
+
+  python vehicle_acceleration_patcher.py --apply
+
+从本补丁备份恢复：
+
+  python vehicle_acceleration_patcher.py --restore
+
+备份文件：
+
+  SOVIET64.exe.vehicle-acceleration.bak
+
+配置示例
+--------
+
+原版：
+
+  "effective_power_multiplier": 3.2,
+  "minimum_power_per_ton": 0.025
+
+约 2 倍普通道路车辆加速度：
+
+  "effective_power_multiplier": 12.8,
+  "minimum_power_per_ton": 0.025
+
+约一半普通道路车辆加速度：
+
+  "effective_power_multiplier": 0.8,
+  "minimum_power_per_ton": 0.025
+
+注意事项
+--------
+
+1. 只支持本次分析对应的 SOVIET64.exe 构建。指令签名、文件大小或寻址不
+   匹配时，脚本会拒绝修改。
+
+2. 修改前必须完全退出游戏；游戏已经载入的代码不会自动刷新。
+
+3. 加速度还会受到总重量、货物、乘员、拖挂、坡度、时间倍率和特殊行驶
+   状态影响。本补丁修改的是质量—功率核心公式中的两个系数。
+
+4. 目标速度和道路限速不会因此提高。这个补丁只改变 D24 逼近 D28 的速度。
+
+5. 如果同时使用其他 EXE 补丁，建议先把其他补丁全部设置完成，再应用本
+   补丁，使本补丁备份包含当时其他补丁的状态。

@@ -1,0 +1,5 @@
+{
+  "growth_multiplier": 150.0,
+  "harvest_multiplier": 9999.0,
+  "description": "农田生长/收获速度倍率。1.0 = 原始值。"
+}

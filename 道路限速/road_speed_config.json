@@ -1,0 +1,70 @@
+{
+  "_notes": [
+    "所有数值单位均为 km/h。",
+    "当前配置已经按共享底层常量合并；同一组里的类型在游戏 EXE 中无法分别设置不同速度。",
+    "desc 会列出这组常量实际覆盖的道路/铁路/跑道类型。",
+    "当前脚本会把 FUN_1403BCD50 的读取点重定向到专用常量区，不再直接改共享常量池，以避免影响 GUI 和其他系统。"
+  ],
+  "entries": {
+    "road_mud_sidewalk_family": {
+      "value_kph": 120.0,
+      "desc": "代表：泥土路、基础人行道、沥青人行道、有路灯沥青人行道"
+    },
+    "road_gravel": {
+      "value_kph": 120.0,
+      "desc": "代表：碎石路"
+    },
+    "road_asphalt_family": {
+      "value_kph": 30000.0,
+      "desc": "代表：沥青路、有路灯和人行道的沥青路、无轨电车道路、单车道道路"
+    },
+    "road_precast_tram_family": {
+      "value_kph": 300.0,
+      "desc": "代表：预制板道路、可通行有轨电车的道路、有轨电车专用道路"
+    },
+    "road_tram_special_family": {
+      "value_kph": 300.0,
+      "desc": "代表：有轨电车铁路连接/特殊连接段，以及两个通常不单独显示的道路特殊子类型"
+    },
+    "road_bridge_wooden_taxiway_family": {
+      "value_kph": 120.0,
+      "desc": "代表：木制道路桥梁、机场滑行道、简易滑行道"
+    },
+    "road_bridge_brick_rail_wood_family": {
+      "value_kph": 300.0,
+      "desc": "代表：砖制道路桥梁族、木质枕轨铁路"
+    },
+    "road_bridge_main_tunnel_metro_family": {
+      "value_kph": 300.0,
+      "desc": "代表：大多数道路桥梁主族、公路隧道、地铁轨道"
+    },
+    "rail_concrete_electric_family": {
+      "value_kph": 400.0,
+      "desc": "代表：混凝土枕轨铁路、电气化铁路"
+    },
+    "rail_bridge_group_121": {
+      "value_kph": 400.0,
+      "desc": "代表：121 km/h 这一组铁路桥梁"
+    },
+    "rail_bridge_group_140": {
+      "value_kph": 400.0,
+      "desc": "代表：140 km/h 这一组铁路桥梁"
+    },
+    "rail_bridge_group_135": {
+      "value_kph": 400.0,
+      "desc": "代表：135 km/h 这一组铁路桥梁"
+    },
+    "rail_tunnel_family": {
+      "value_kph": 400.0,
+      "desc": "代表：铁路隧道、地铁隧道"
+    },
+    "sidewalk_dirt": {
+      "value_kph": 120.0,
+      "desc": "代表：泥土路人行道"
+    },
+    "runway_main_family": {
+      "value_kph": 120.0,
+      "desc": "代表：机场跑道、简易跑道"
+    }
+  }
+}

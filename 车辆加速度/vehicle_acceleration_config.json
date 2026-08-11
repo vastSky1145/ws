@@ -1,0 +1,10 @@
+{
+  "_notes": [
+    "effective_power_multiplier：道路机动车功率倍率，原版为 3.2；越大，加速度越高。",
+    "minimum_power_per_ton：每吨重量的保底功率系数，原版为 0.025；只在有效功率非常低时生效。",
+    "普通道路机动车近似满足：加速度与 sqrt(effective_power_multiplier * 功率 / 重量) 成正比。",
+    "minimum_power_per_ton 必须大于 0，以避免零功率车辆产生除零或无穷值。"
+  ],
+  "effective_power_multiplier": 3200,
+  "minimum_power_per_ton": 0.025
+}

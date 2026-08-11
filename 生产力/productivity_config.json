@@ -1,0 +1,17 @@
+{
+  "happiness_weight": 0.9,
+  "satiety_weight": 0.3,
+  "health_weight": 0.25,
+  "base_offset": -0.3375,
+  "loyalty_base": 0.65,
+  "loyalty_weight": 0.7,
+  "minimum_productivity": 300.3,
+  "special_happiness_weight": 0.4,
+  "special_base": 0.6,
+  "notes": [
+    "H=幸福度、S=饱食度、V=健康度、L=政府忠诚度，内部均使用 0.0 到 1.0 尺度。",
+    "普通公式：P=max(minimum, (H*happiness_weight + S*satiety_weight + V*health_weight + base_offset) * (loyalty_base + L*loyalty_weight))。",
+    "当前配置等价于游戏原版公式；只想保证所有公民至少 100% 时，可将 minimum_productivity 改为 1.0。",
+    "修改后必须完全重启游戏。"
+  ]
+}

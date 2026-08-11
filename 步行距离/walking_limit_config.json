@@ -1,0 +1,8 @@
+{
+  "_comment": "居民步行前往工作建筑的最大距离阈值，单位是米。脚本会修改两条 building walking-list 重建路径，并把建筑面板“可步行前往的建筑”overlay 的两处独立 480m 读点改到专用常量，因此会同时影响真实可步行范围，并且已经实测覆盖建筑面板与蓝图摆放 walking 预览。",
+  "entries": {
+    "walking_workplace_limit": {
+      "value_meters": 1200.0
+    }
+  }
+}
