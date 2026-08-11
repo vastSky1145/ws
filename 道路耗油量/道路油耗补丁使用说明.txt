@@ -1,0 +1,42 @@
+道路车辆基础油耗补丁
+====================
+
+脚本：road_fuel_patcher.py
+配置：road_fuel_config.json
+当前支持：Steam build 23935965（2026-08-11 检查）
+
+默认目录约定
+------------
+
+脚本位于：SovietRepublic\脚本\道路耗油量
+目标位于：SovietRepublic\SOVIET64.exe
+
+脚本根据自身位置解析路径，因此可以从任意当前工作目录启动。
+
+统一命令
+--------
+
+python road_fuel_patcher.py status
+python road_fuel_patcher.py dry-run
+python road_fuel_patcher.py apply
+python road_fuel_patcher.py restore
+
+需要操作其他 EXE 副本时：
+
+python road_fuel_patcher.py dry-run --exe "D:\test\SOVIET64.exe"
+
+作用范围
+--------
+
+只把道路车辆基础油耗公式中的 150.0 除数读取点重定向到专用常量。
+不修改共享 150.0 常量，不修改后续共享 0.7 常量。
+
+road_fuel_multiplier：
+
+1.0   原版油耗
+0.5   原版一半
+0.001 原版千分之一
+0.0   通过正无穷除数得到近似零油耗
+
+恢复只处理本补丁拥有的 8 字节范围，不覆盖其他补丁。
+

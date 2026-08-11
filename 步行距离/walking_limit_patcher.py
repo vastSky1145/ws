@@ -1,438 +1,223 @@
 from __future__ import annotations
 
-import argparse
-import json
 import math
-import shutil
 import struct
+import sys
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 
-IMAGE_BASE = 0x140000000
-EXE_NAME = "SOVIET64.exe"
-BACKUP_SUFFIX = ".walking-limit.bak"
-DEFAULT_LIMIT_METERS = 480.0
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR.parent))
 
-INLINE_BUILDER_FUNCTION_VA = 0x14012E1D0
-POOL_BUILDER_FUNCTION_VA = 0x14012E6E0
-CUTOFF_FUNCTION_VA = 0x1405793D0
-PANEL_OVERLAY_FUNCTION_VA = 0x14043EDB0
-
-INLINE_LIMIT_VA = 0x14012E2E1
-SHARED_POOL_LIMIT_VA = 0x14090AEE0
-DEDICATED_POOL_LIMIT_VA = 0x14090AEEC
-POOL_REDIRECT_DISP_VA = 0x14012E7B3
-POOL_REDIRECT_INSN_VA = 0x14012E7AF
-
-PANEL_PREVIEW_LIMIT_POOL_VA = 0x140951DE4
-PANEL_PREVIEW_LIMIT_POOL_BLOCK_VA = 0x140951DE0
-PANEL_PREVIEW_LIMIT_POOL_SIZE = 0x20
-DEDICATED_POOL_RESERVED_SIZE = 0x8
-PANEL_PREVIEW_SITES: tuple[dict[str, Any], ...] = (
-    {
-        "name": "panel_walk_overlay_primary",
-        "function_va": PANEL_OVERLAY_FUNCTION_VA,
-        "insn_va": 0x14043EEEA,
-        "disp_va": 0x14043EEEE,
-        "insn_len": 8,
-        "opcode": bytes.fromhex("F30F1005"),
-    },
-    {
-        "name": "panel_walk_overlay_fallback",
-        "function_va": PANEL_OVERLAY_FUNCTION_VA,
-        "insn_va": 0x14043F6D5,
-        "disp_va": 0x14043F6D9,
-        "insn_len": 8,
-        "opcode": bytes.fromhex("F30F1005"),
-    },
+from _common.patcher_core import (  # noqa: E402
+    ConfigError,
+    OwnedRange,
+    PEImage,
+    PatchPlan,
+    PatchStatus,
+    VerificationError,
+    assert_bytes,
+    f32,
+    put_bytes,
+    put_f32,
+    read_json_object,
+    rip_target,
+    run_patcher,
+    set_rip_target,
 )
 
-PANEL_SOURCE_BUILDING_OFFSET = 0xD298
-BUILDING_WALK_LIST_BEGIN_OFFSET = 0xCA8
-BUILDING_WALK_LIST_END_OFFSET = 0xCB0
-BUILDING_WALK_LIST_ENTRY_STRIDE = 0xF0
-BUILDING_WALK_LIST_ENTRY_BUILDING_PTR_OFFSET = 0x8
 
+PATCH_ID = "walking-limit"
+PATCH_NAME = "居民步行距离"
+CONFIG_NAME = "walking_limit_config.json"
 PATCH_KEY = "walking_workplace_limit"
+ORIGINAL_LIMIT = 480.0
 
-FUNCTION_SIGNATURES: dict[int, str] = {
-    INLINE_BUILDER_FUNCTION_VA: "488BC45556574154415541564157488D",
-    POOL_BUILDER_FUNCTION_VA: "488BC45557415441564157488DA898FC",
-    CUTOFF_FUNCTION_VA: "4053565741554881ECC8000000488B42",
-    PANEL_OVERLAY_FUNCTION_VA: "488BC448894808555356574154415541",
+FUNCTION_SIGNATURES = {
+    0x14012E1C0: bytes.fromhex("48 8B C4 55 56 57 41 54 41 55 41 56 41 57 48 8D"),
+    0x14012E6D0: bytes.fromhex("48 8B C4 55 57 41 54 41 56 41 57 48 8D A8 98 FC"),
+    0x140579610: bytes.fromhex("40 53 56 57 41 55 48 81 EC C8 00 00 00 48 8B 42"),
+    0x14043EFB0: bytes.fromhex("48 8B C4 48 89 48 08 55 53 56 57 41 54 41 55 41"),
 }
 
-PATCH_INFO: dict[str, Any] = {
-    "default_meters": DEFAULT_LIMIT_METERS,
-    "desc": (
-        "居民步行前往工作建筑时，建筑 walking-list 重建阶段使用的最大距离阈值。"
-        "当前版本会同时修改 building-side cache 的两条重建路径，以及建筑面板"
-        "“可步行前往的建筑”可视 overlay 的两处独立 480m 读点，"
-        "因此会影响真实可步行范围，并且已经实测覆盖建筑面板与蓝图摆放 walking 预览。"
-    ),
-}
+INLINE_IMMEDIATE_INSTRUCTION_VA = 0x14012E2CD
+INLINE_IMMEDIATE_PREFIX = bytes.fromhex("C7 44 24 7C")
+INLINE_LIMIT_VA = 0x14012E2D1
+ORIGINAL_POOL_LIMIT_VA = 0x14090AF20
+DEDICATED_LIMIT_VA = 0x140991CC0
+DEDICATED_SLOT_SIZE = 0x10
+DEDICATED_MARKER = b"WALKv3" + b"\x00" * 6
 
 
-def load_bytes(path: Path) -> bytearray:
-    return bytearray(path.read_bytes())
+@dataclass(frozen=True)
+class Reader:
+    label: str
+    va: int
+    prefix: bytes = bytes.fromhex("F3 0F 10 05")
 
 
-def read_u16(data: bytes, offset: int) -> int:
-    return struct.unpack_from("<H", data, offset)[0]
+READERS = (
+    Reader("building walking-list pooled builder", 0x14012E79F),
+    Reader("building panel overlay primary", 0x14043F0EA),
+    Reader("building panel overlay fallback", 0x14043F8D5),
+)
 
 
-def read_u32(data: bytes, offset: int) -> int:
-    return struct.unpack_from("<I", data, offset)[0]
-
-
-def read_u64(data: bytes, offset: int) -> int:
-    return struct.unpack_from("<Q", data, offset)[0]
-
-
-def rva_to_file_offset(data: bytes, rva: int) -> int:
-    pe_offset = read_u32(data, 0x3C)
-    if data[pe_offset : pe_offset + 4] != b"PE\x00\x00":
-        raise ValueError("Not a valid PE file.")
-
-    number_of_sections = read_u16(data, pe_offset + 6)
-    optional_header_size = read_u16(data, pe_offset + 20)
-    optional_header_offset = pe_offset + 24
-    magic = read_u16(data, optional_header_offset)
-    if magic != 0x20B:
-        raise ValueError("Only PE32+ is supported.")
-
-    image_base = read_u64(data, optional_header_offset + 24)
-    if image_base != IMAGE_BASE:
-        raise ValueError(f"Unexpected image base 0x{image_base:X}.")
-
-    section_offset = optional_header_offset + optional_header_size
-    for index in range(number_of_sections):
-        base = section_offset + index * 40
-        virtual_size = read_u32(data, base + 8)
-        virtual_address = read_u32(data, base + 12)
-        raw_size = read_u32(data, base + 16)
-        raw_ptr = read_u32(data, base + 20)
-        mapped_size = max(virtual_size, raw_size)
-        if virtual_address <= rva < virtual_address + mapped_size:
-            return raw_ptr + (rva - virtual_address)
-
-    raise ValueError(f"RVA 0x{rva:X} is not inside any section.")
-
-
-def va_to_file_offset(data: bytes, va: int) -> int:
-    return rva_to_file_offset(data, va - IMAGE_BASE)
-
-
-def read_f32(data: bytes, va: int) -> float:
-    return struct.unpack_from("<f", data, va_to_file_offset(data, va))[0]
-
-
-def write_f32(data: bytearray, va: int, value: float) -> None:
-    struct.pack_into("<f", data, va_to_file_offset(data, va), float(value))
-
-
-def read_bytes_at(data: bytes, va: int, size: int) -> bytes:
-    offset = va_to_file_offset(data, va)
-    return bytes(data[offset : offset + size])
-
-
-def write_bytes_at(data: bytearray, va: int, raw: bytes) -> None:
-    offset = va_to_file_offset(data, va)
-    data[offset : offset + len(raw)] = raw
-
-
-def verify_function_signatures(data: bytes) -> None:
-    for function_va, expected_hex in FUNCTION_SIGNATURES.items():
-        expected = bytes.fromhex(expected_hex)
-        actual = read_bytes_at(data, function_va, len(expected))
-        if actual != expected:
-            raise ValueError(
-                f"Unexpected function signature at 0x{function_va:X}. "
-                "This game build does not match the walking-limit patcher."
-            )
-
-
-def verify_pool_redirect_instruction(data: bytes) -> None:
-    insn = read_bytes_at(data, POOL_REDIRECT_INSN_VA, 8)
-    if insn[:4] != bytes.fromhex("F30F1005"):
-        raise ValueError(
-            f"Unexpected instruction at 0x{POOL_REDIRECT_INSN_VA:X}; "
-            "the pooled walking-limit load no longer matches the expected MOVSS form."
-        )
-
-
-def verify_site_opcode(data: bytes, site: dict[str, Any]) -> None:
-    insn = read_bytes_at(data, site["insn_va"], site["insn_len"])
-    opcode = site["opcode"]
-    if insn[: len(opcode)] != opcode:
-        raise ValueError(
-            f"Unexpected instruction at 0x{site['insn_va']:X}; "
-            f"{site['name']} no longer matches the expected opcode form."
-        )
-
-
-def verify_panel_preview_pool(data: bytes) -> None:
-    pool = read_bytes_at(data, PANEL_PREVIEW_LIMIT_POOL_BLOCK_VA, PANEL_PREVIEW_LIMIT_POOL_SIZE)
-    if any(pool[DEDICATED_POOL_RESERVED_SIZE:]):
-        raise ValueError(
-            "The chosen panel preview dedicated pool is not empty in this build. "
-            "Pick a different zero-filled slack region before patching."
-        )
-
-
-def verify_panel_preview_sites(data: bytes) -> None:
-    for site in PANEL_PREVIEW_SITES:
-        verify_site_opcode(data, site)
-
-
-def get_pool_target_va(data: bytes) -> int:
-    disp_bytes = read_bytes_at(data, POOL_REDIRECT_DISP_VA, 4)
-    disp = struct.unpack("<i", disp_bytes)[0]
-    next_va = POOL_REDIRECT_INSN_VA + 8
-    return next_va + disp
-
-
-def set_pool_target_va(data: bytearray, target_va: int) -> None:
-    next_va = POOL_REDIRECT_INSN_VA + 8
-    disp = target_va - next_va
-    if not -(2**31) <= disp < 2**31:
-        raise ValueError(f"Target VA 0x{target_va:X} is out of RIP-relative range.")
-    write_bytes_at(data, POOL_REDIRECT_DISP_VA, struct.pack("<i", disp))
-
-
-def get_site_target_va(data: bytes, site: dict[str, Any]) -> int:
-    disp_bytes = read_bytes_at(data, site["disp_va"], 4)
-    disp = struct.unpack("<i", disp_bytes)[0]
-    next_va = site["insn_va"] + site["insn_len"]
-    return next_va + disp
-
-
-def set_site_target_va(data: bytearray, site: dict[str, Any], target_va: int) -> None:
-    next_va = site["insn_va"] + site["insn_len"]
-    disp = target_va - next_va
-    if not -(2**31) <= disp < 2**31:
-        raise ValueError(f"Target VA 0x{target_va:X} is out of RIP-relative range.")
-    write_bytes_at(data, site["disp_va"], struct.pack("<i", disp))
-
-
-def describe_target_source(target_va: int) -> str:
-    if target_va == DEDICATED_POOL_LIMIT_VA:
-        return "dedicated"
-    if target_va == PANEL_PREVIEW_LIMIT_POOL_VA:
-        return "panel-dedicated"
-    if target_va == SHARED_POOL_LIMIT_VA:
-        return "shared"
-    return "custom"
-
-
-def parse_config_value(value: Any) -> float:
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, dict):
-        has_value = "value_meters" in value or "value_raw" in value or "value" in value
-        if not has_value:
-            raise ValueError(f"Unsupported config value: {value!r}")
-        if "value_meters" in value:
-            return float(value["value_meters"])
-        if "value_raw" in value:
-            return float(value["value_raw"])
-        return float(value["value"])
-    raise ValueError(f"Unsupported config value: {value!r}")
-
-
-def read_config(path: Path) -> dict[str, float]:
-    raw: Any = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("Config root must be a JSON object.")
-
-    entries = raw.get("entries", {})
-    if not isinstance(entries, dict):
-        raise ValueError("entries must be a JSON object.")
-
-    result: dict[str, float] = {}
-    for key, value in entries.items():
-        if key.startswith("_"):
-            continue
-        if key != PATCH_KEY:
-            raise ValueError(f"Unknown config key in entries: {key}")
-        result[key] = parse_config_value(value)
+def slot_bytes(limit: float) -> bytes:
+    result = struct.pack("<f", limit) + DEDICATED_MARKER
+    if len(result) != DEDICATED_SLOT_SIZE:
+        raise VerificationError("内部错误：步行距离专用槽长度不正确。")
     return result
 
 
-def ensure_backup(path: Path) -> Path:
-    backup_path = path.with_name(path.name + BACKUP_SUFFIX)
-    if not backup_path.exists():
-        shutil.copy2(path, backup_path)
-    return backup_path
-
-
-def format_value(value: float) -> str:
-    if math.isclose(value, round(value), rel_tol=0.0, abs_tol=1e-6):
-        return str(int(round(value)))
-    return f"{value:.6f}".rstrip("0").rstrip(".")
-
-
-def cmd_inspect(exe_path: Path) -> int:
-    data = load_bytes(exe_path)
-    verify_function_signatures(data)
-    verify_pool_redirect_instruction(data)
-    verify_panel_preview_sites(data)
-    verify_panel_preview_pool(data)
-
-    inline_value = read_f32(data, INLINE_LIMIT_VA)
-    pool_target_va = get_pool_target_va(data)
-    pooled_value = read_f32(data, pool_target_va)
-    dedicated_value = read_f32(data, DEDICATED_POOL_LIMIT_VA)
-    shared_value = read_f32(data, SHARED_POOL_LIMIT_VA)
-    panel_dedicated_value = read_f32(data, PANEL_PREVIEW_LIMIT_POOL_VA)
-    panel_preview_lines: list[str] = []
-    for site in PANEL_PREVIEW_SITES:
-        site_target_va = get_site_target_va(data, site)
-        site_value = read_f32(data, site_target_va)
-        panel_preview_lines.append(
-            f"  {site['name']}={site_value:.3f}m source={describe_target_source(site_target_va)} "
-            f"source_va=0x{site_target_va:X} insn_va=0x{site['insn_va']:X}"
+def owned_ranges(image: PEImage) -> tuple[OwnedRange, ...]:
+    ranges = [
+        OwnedRange(
+            "inline walking limit float",
+            image.va_to_offset(INLINE_LIMIT_VA, 4),
+            4,
         )
-
-    print(f"Target: {exe_path}")
-    print(f"Inline builder: 0x{INLINE_BUILDER_FUNCTION_VA:X}")
-    print(f"Pooled builder: 0x{POOL_BUILDER_FUNCTION_VA:X}")
-    print(f"Cutoff helper: 0x{CUTOFF_FUNCTION_VA:X}")
-    print(f"Panel overlay builder: 0x{PANEL_OVERLAY_FUNCTION_VA:X}")
-    print()
-    print(
-        f"[walking] {PATCH_KEY}\n"
-        f"  inline_current={inline_value:.3f}m va=0x{INLINE_LIMIT_VA:X}\n"
-        f"  pooled_current={pooled_value:.3f}m source={describe_target_source(pool_target_va)} source_va=0x{pool_target_va:X}\n"
-        f"  dedicated_pool_current={dedicated_value:.3f}m dedicated_va=0x{DEDICATED_POOL_LIMIT_VA:X}\n"
-        f"  shared_pool_current={shared_value:.3f}m shared_va=0x{SHARED_POOL_LIMIT_VA:X}\n"
-        f"  panel_dedicated_current={panel_dedicated_value:.3f}m dedicated_va=0x{PANEL_PREVIEW_LIMIT_POOL_VA:X}\n"
-        f"{chr(10).join(panel_preview_lines)}\n"
-        f"  note=patched walking range now also covers the verified panel/blueprint preview readers\n"
-        f"  default={PATCH_INFO['default_meters']:.3f}m\n"
-        f"  desc={PATCH_INFO['desc']}"
-    )
-    return 0
-
-
-def cmd_patch(exe_path: Path, config_path: Path) -> int:
-    data = load_bytes(exe_path)
-    verify_function_signatures(data)
-    verify_pool_redirect_instruction(data)
-    verify_panel_preview_sites(data)
-    verify_panel_preview_pool(data)
-    values = read_config(config_path)
-    if PATCH_KEY not in values:
-        raise ValueError(f"Config must define entries.{PATCH_KEY}.")
-
-    new_limit = values[PATCH_KEY]
-    backup_path = ensure_backup(exe_path)
-    before_inline = read_f32(data, INLINE_LIMIT_VA)
-    before_pool_target = get_pool_target_va(data)
-    before_pool_value = read_f32(data, before_pool_target)
-    before_panel_targets = [get_site_target_va(data, site) for site in PANEL_PREVIEW_SITES]
-    before_panel_values = [read_f32(data, target_va) for target_va in before_panel_targets]
-
-    write_f32(data, INLINE_LIMIT_VA, new_limit)
-    set_pool_target_va(data, DEDICATED_POOL_LIMIT_VA)
-    write_f32(data, DEDICATED_POOL_LIMIT_VA, new_limit)
-    for site in PANEL_PREVIEW_SITES:
-        set_site_target_va(data, site, PANEL_PREVIEW_LIMIT_POOL_VA)
-    write_f32(data, PANEL_PREVIEW_LIMIT_POOL_VA, new_limit)
-
-    after_pool_target = get_pool_target_va(data)
-    after_inline = read_f32(data, INLINE_LIMIT_VA)
-    after_pool_value = read_f32(data, after_pool_target)
-    after_panel_target = read_f32(data, PANEL_PREVIEW_LIMIT_POOL_VA)
-
-    print(f"Backup: {backup_path}")
-    print(
-        f"{PATCH_KEY:28} "
-        f"inline {format_value(before_inline):>8}m -> {format_value(after_inline):>8}m "
-        f"(va=0x{INLINE_LIMIT_VA:X})"
-    )
-    print(
-        f"{'':28} "
-        f"pooled {format_value(before_pool_value):>8}m -> {format_value(after_pool_value):>8}m "
-        f"(source 0x{before_pool_target:X} -> 0x{after_pool_target:X})"
-    )
-    for site, before_target_va, before_value in zip(PANEL_PREVIEW_SITES, before_panel_targets, before_panel_values):
-        print(
-            f"{'':28} "
-            f"{site['name'][:20]:20} "
-            f"{format_value(before_value):>8}m -> {format_value(after_panel_target):>8}m "
-            f"(source 0x{before_target_va:X} -> 0x{PANEL_PREVIEW_LIMIT_POOL_VA:X})"
+    ]
+    ranges.extend(
+        OwnedRange(
+            f"{reader.label} RIP 位移",
+            image.va_to_offset(reader.va + 4, 4),
+            4,
         )
+        for reader in READERS
+    )
+    ranges.append(
+        OwnedRange(
+            "步行距离专用常量槽",
+            image.va_to_offset(DEDICATED_LIMIT_VA, DEDICATED_SLOT_SIZE),
+            DEDICATED_SLOT_SIZE,
+        )
+    )
+    return tuple(ranges)
 
+
+def verify(image: PEImage) -> tuple[str, float, tuple[int, ...], float]:
+    for va, signature in FUNCTION_SIGNATURES.items():
+        assert_bytes(image, va, signature, f"步行距离函数 0x{va:X} ")
+    assert_bytes(
+        image,
+        INLINE_IMMEDIATE_INSTRUCTION_VA,
+        INLINE_IMMEDIATE_PREFIX,
+        "inline 480m 指令",
+    )
+    if image.read(ORIGINAL_POOL_LIMIT_VA, 4) != struct.pack("<f", ORIGINAL_LIMIT):
+        raise VerificationError("步行距离原版共享 480.0 常量不匹配。")
+
+    targets: list[int] = []
+    for reader in READERS:
+        assert_bytes(image, reader.va, reader.prefix, f"{reader.label} ")
+        target = rip_target(image, reader.va)
+        if target not in (ORIGINAL_POOL_LIMIT_VA, DEDICATED_LIMIT_VA):
+            raise VerificationError(
+                f"{reader.label} 指向未知地址 0x{target:X}。"
+            )
+        targets.append(target)
+
+    inline = image.f32(INLINE_LIMIT_VA)
+    slot = image.read(DEDICATED_LIMIT_VA, DEDICATED_SLOT_SIZE)
+    dedicated = struct.unpack_from("<f", slot)[0]
+    if (
+        image.read(INLINE_LIMIT_VA, 4) == struct.pack("<f", ORIGINAL_LIMIT)
+        and all(target == ORIGINAL_POOL_LIMIT_VA for target in targets)
+        and slot == b"\x00" * DEDICATED_SLOT_SIZE
+    ):
+        state = "original"
+    elif (
+        all(target == DEDICATED_LIMIT_VA for target in targets)
+        and slot[4:] == DEDICATED_MARKER
+        and math.isfinite(inline)
+        and inline > 0.0
+        and image.read(INLINE_LIMIT_VA, 4) == slot[:4]
+    ):
+        state = "patched"
+    else:
+        state = "unknown"
+    return state, inline, tuple(targets), dedicated
+
+
+def load_limit(config_path: Path) -> float:
+    config = read_json_object(config_path)
+    entries = config.get("entries")
+    if not isinstance(entries, dict):
+        raise ConfigError("配置缺少 entries 对象。")
+    unknown = [key for key in entries if key != PATCH_KEY and not str(key).startswith("_")]
+    if unknown:
+        raise ConfigError("entries 包含未知键：" + ", ".join(map(str, unknown)))
+    raw = entries.get(PATCH_KEY)
+    if not isinstance(raw, dict):
+        raise ConfigError(f"配置缺少 entries.{PATCH_KEY} 对象。")
+    value = raw.get("value_meters", raw.get("value"))
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"entries.{PATCH_KEY}.value_meters 必须是数字。")
+    number = float(value)
+    if not math.isfinite(number) or not 0.0 < number <= 1_000_000.0:
+        raise ConfigError("步行距离必须是 0 到 1,000,000 米之间的有限正数。")
+    return f32(number, "步行距离")
+
+
+def status_builder(image: PEImage, config_path: Path) -> PatchStatus:
+    state, inline, targets, dedicated = verify(image)
+    label = {
+        "original": "原版 480 米步行距离",
+        "patched": "已启用步行距离专用常量",
+        "unknown": "未知或部分状态",
+    }[state]
+    lines = [
+        f"inline builder：{inline:.9g} m（0x{INLINE_LIMIT_VA:X}）",
+        f"专用常量：{dedicated:.9g} m（0x{DEDICATED_LIMIT_VA:X}）",
+    ]
+    for reader, target in zip(READERS, targets):
+        lines.append(f"{reader.label}：0x{reader.va:X} -> 0x{target:X}")
     try:
-        exe_path.write_bytes(data)
-    except PermissionError as exc:
-        raise PermissionError(
-            f"Cannot write {exe_path}. Close the game before patching EXE constants."
-        ) from exc
-    print(
-        "Patched both building-side walking-list rebuild paths and redirected the building-panel "
-        "walking overlay's two independent 480m reads to a dedicated pool."
+        configured = load_limit(config_path)
+        lines.append(f"配置目标：{configured:.9g} m")
+    except ConfigError as exc:
+        lines.append(f"配置状态：不可用（{exc}）")
+    return PatchStatus(state, label, tuple(lines))
+
+
+def plan_builder(image: PEImage, config_path: Path) -> PatchPlan:
+    state, _, _, _ = verify(image)
+    if state not in ("original", "patched"):
+        raise VerificationError("步行距离补丁处于未知或部分状态，拒绝覆盖。")
+    limit = load_limit(config_path)
+    after = bytearray(image.data)
+    put_f32(after, image, INLINE_LIMIT_VA, limit)
+    for reader in READERS:
+        set_rip_target(after, image, reader.va, DEDICATED_LIMIT_VA)
+    put_bytes(after, image, DEDICATED_LIMIT_VA, slot_bytes(limit))
+    after_state, after_inline, _, after_dedicated = verify(PEImage(bytes(after)))
+    if after_state != "patched":
+        raise VerificationError("内部错误：步行距离补丁生成后无法识别。")
+    return PatchPlan(
+        after=bytes(after),
+        owned_ranges=owned_ranges(image),
+        source_state=state,
+        summary=(
+            f"步行距离：{after_inline:.9g} m",
+            f"专用常量：{after_dedicated:.9g} m",
+            "同时覆盖两条 walking-list 重建路径和建筑面板/蓝图预览的两个读取点。",
+        ),
     )
-    return 0
-
-
-def cmd_restore(exe_path: Path) -> int:
-    backup_path = exe_path.with_name(exe_path.name + BACKUP_SUFFIX)
-    if not backup_path.exists():
-        raise FileNotFoundError(f"Backup not found: {backup_path}")
-    try:
-        shutil.copy2(backup_path, exe_path)
-    except PermissionError as exc:
-        raise PermissionError(f"Cannot restore {exe_path} while the game is running.") from exc
-    print(f"Restored from {backup_path}")
-    return 0
-
-
-def default_exe_path() -> Path:
-    return Path(__file__).resolve().with_name(EXE_NAME)
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Patch resident walking-to-work distance limit in SOVIET64.exe."
-    )
-    parser.add_argument(
-        "command",
-        choices=["inspect", "patch", "restore"],
-        help="inspect current values, patch from config, or restore from backup",
-    )
-    parser.add_argument(
-        "--exe",
-        type=Path,
-        default=default_exe_path(),
-        help="Path to SOVIET64.exe",
-    )
-    parser.add_argument(
-        "--config",
-        type=Path,
-        default=Path(__file__).resolve().with_name("walking_limit_config.json"),
-        help="Path to JSON config used by patch",
-    )
-    return parser
 
 
 def main() -> int:
-    parser = build_parser()
-    args = parser.parse_args()
-
-    exe_path = args.exe.resolve()
-    if not exe_path.exists():
-        raise FileNotFoundError(f"Game executable not found: {exe_path}")
-
-    if args.command == "inspect":
-        return cmd_inspect(exe_path)
-    if args.command == "patch":
-        if not args.config.exists():
-            raise FileNotFoundError(f"Config not found: {args.config}")
-        return cmd_patch(exe_path, args.config.resolve())
-    return cmd_restore(exe_path)
+    return run_patcher(
+        patch_id=PATCH_ID,
+        patch_name=PATCH_NAME,
+        description="修改居民前往工作建筑的步行距离及其面板/蓝图预览。",
+        script_file=__file__,
+        config_name=CONFIG_NAME,
+        status_builder=status_builder,
+        plan_builder=plan_builder,
+        range_builder=owned_ranges,
+    )
 
 
 if __name__ == "__main__":

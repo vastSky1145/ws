@@ -1,28 +1,38 @@
 from __future__ import annotations
 
-import argparse
-import hashlib
-import json
 import math
-import shutil
 import struct
+import sys
 from pathlib import Path
 
 
-IMAGE_BASE = 0x140000000
-EXPECTED_FILE_SIZE = 10_308_096
-EXE_NAME = "SOVIET64.exe"
-BACKUP_SUFFIX = ".productivity.bak"
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR.parent))
 
-# Citizen productivity function in the 2026-06-10 build.
-FUNCTION_VA = 0x1408240B0
-FUNCTION_SIZE = 0x113
-ORIGINAL_FUNCTION_SHA256 = (
-    "A42CCC6CD9E49F7093174CBB8A412F99CFEAE1F59EA18BF979067DCEFDC9E114"
+from _common.patcher_core import (  # noqa: E402
+    ConfigError,
+    OwnedRange,
+    PEImage,
+    PatchPlan,
+    PatchStatus,
+    VerificationError,
+    f32,
+    read_json_object,
+    run_patcher,
+    sha256,
 )
 
-# The replacement is position-independent. Its RIP-relative operands point to
-# the private float table at offsets 0xA0..0xC0 within the same function.
+
+PATCH_ID = "productivity"
+PATCH_NAME = "公民生产力公式"
+CONFIG_NAME = "productivity_config.json"
+FUNCTION_VA = 0x140824290
+FUNCTION_SIZE = 0x113
+ORIGINAL_FUNCTION_SHA256 = (
+    "4B02EE4496849AEA7F4C7BB53C6D79A527BFA08B8D1088EDAEC9DC7A567D9192"
+)
+
+# 位置无关替换函数；所有 RIP 操作数都指向同一函数内 0xA0..0xC0 的参数表。
 PATCH_TEMPLATE = bytes.fromhex(
     "488B42204885C0742F488B80180300004885C0742383B8600300004C751A"
     "F30F1082D8000000F30F59058E000000F30F58058A000000EB5C"
@@ -61,51 +71,17 @@ DEFAULT_PARAMETERS = {
 }
 
 
-def read_u16(data: bytes, offset: int) -> int:
-    return struct.unpack_from("<H", data, offset)[0]
+def owned_ranges(image: PEImage) -> tuple[OwnedRange, ...]:
+    return (
+        OwnedRange(
+            "生产力函数",
+            image.va_to_offset(FUNCTION_VA, FUNCTION_SIZE),
+            FUNCTION_SIZE,
+        ),
+    )
 
 
-def read_u32(data: bytes, offset: int) -> int:
-    return struct.unpack_from("<I", data, offset)[0]
-
-
-def read_u64(data: bytes, offset: int) -> int:
-    return struct.unpack_from("<Q", data, offset)[0]
-
-
-def sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest().upper()
-
-
-def rva_to_file_offset(data: bytes, rva: int) -> int:
-    pe_offset = read_u32(data, 0x3C)
-    if data[pe_offset : pe_offset + 4] != b"PE\x00\x00":
-        raise ValueError("不是有效的 PE 文件。")
-
-    number_of_sections = read_u16(data, pe_offset + 6)
-    optional_header_size = read_u16(data, pe_offset + 20)
-    optional_header_offset = pe_offset + 24
-    if read_u16(data, optional_header_offset) != 0x20B:
-        raise ValueError("只支持 64 位 PE32+ 文件。")
-    if read_u64(data, optional_header_offset + 24) != IMAGE_BASE:
-        raise ValueError("EXE ImageBase 与目标版本不一致。")
-
-    section_offset = optional_header_offset + optional_header_size
-    for index in range(number_of_sections):
-        base = section_offset + index * 40
-        virtual_address = read_u32(data, base + 12)
-        raw_size = read_u32(data, base + 16)
-        raw_pointer = read_u32(data, base + 20)
-        if virtual_address <= rva < virtual_address + raw_size:
-            return raw_pointer + (rva - virtual_address)
-    raise ValueError(f"RVA 0x{rva:X} 不在任何文件映射节中。")
-
-
-def va_to_file_offset(data: bytes, va: int) -> int:
-    return rva_to_file_offset(data, va - IMAGE_BASE)
-
-
-def read_patch_parameters(function: bytes) -> dict[str, float]:
+def read_parameters(function: bytes) -> dict[str, float]:
     return {
         name: struct.unpack_from("<f", function, offset)[0]
         for name, offset in PARAMETER_OFFSETS.items()
@@ -115,16 +91,21 @@ def read_patch_parameters(function: bytes) -> dict[str, float]:
 def validate_parameters(parameters: dict[str, float]) -> None:
     for name, value in parameters.items():
         if not math.isfinite(value):
-            raise ValueError(f"{name} 必须是有限数字。")
-        lower, upper = (0.0, 1000000000.0) if name == "minimum_productivity" else (-100.0, 100.0)
-        if not lower <= value <= upper:
-            raise ValueError(f"{name} 必须在 {lower:g} 到 {upper:g} 之间。")
+            raise ConfigError(f"{name} 必须是有限数字。")
+        if name == "minimum_productivity":
+            if not 0.0 <= value <= 1_000_000_000.0:
+                raise ConfigError(
+                    "minimum_productivity 必须在 0 到 1,000,000,000 之间。"
+                )
+        elif not -100.0 <= value <= 100.0:
+            raise ConfigError(f"{name} 必须在 -100 到 100 之间。")
 
 
-def identify_function(function: bytes) -> tuple[str, dict[str, float] | None]:
+def identify(function: bytes) -> tuple[str, dict[str, float] | None]:
+    if len(function) != FUNCTION_SIZE:
+        raise VerificationError("生产力函数读取不完整。")
     if sha256(function) == ORIGINAL_FUNCTION_SHA256:
         return "original", None
-
     prefix_matches = (
         function[:PATCH_CODE_PREFIX_SIZE]
         == PATCH_TEMPLATE[:PATCH_CODE_PREFIX_SIZE]
@@ -133,211 +114,117 @@ def identify_function(function: bytes) -> tuple[str, dict[str, float] | None]:
         FUNCTION_SIZE - len(PATCH_TEMPLATE)
     )
     if prefix_matches and tail_matches:
-        parameters = read_patch_parameters(function)
-        validate_parameters(parameters)
+        parameters = read_parameters(function)
+        try:
+            validate_parameters(parameters)
+        except ConfigError as exc:
+            raise VerificationError(f"已安装生产力补丁的参数无效：{exc}") from exc
         return "patched", parameters
     return "unknown", None
 
 
-def verify_build(data: bytes) -> tuple[int, str, dict[str, float] | None]:
-    if len(data) != EXPECTED_FILE_SIZE:
-        raise ValueError(
-            f"文件大小不匹配：{len(data)}，期望 {EXPECTED_FILE_SIZE}。"
-        )
-
-    function_offset = va_to_file_offset(data, FUNCTION_VA)
-    function = data[function_offset : function_offset + FUNCTION_SIZE]
-    if len(function) != FUNCTION_SIZE:
-        raise ValueError("生产力函数超出文件边界。")
-
-    state, parameters = identify_function(function)
+def verify(image: PEImage) -> tuple[str, dict[str, float] | None, bytes]:
+    function = image.read(FUNCTION_VA, FUNCTION_SIZE)
+    state, parameters = identify(function)
     if state == "unknown":
-        raise ValueError(
-            "生产力函数既不是已知原版，也不是本脚本生成的补丁；"
-            "拒绝覆盖未知游戏版本或其他补丁。"
+        raise VerificationError(
+            "生产力函数既不是当前原版，也不是本脚本生成的补丁。"
         )
-    return function_offset, state, parameters
+    return state, parameters, function
 
 
-def parse_config(config_path: Path) -> dict[str, float]:
-    config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+def load_parameters(config_path: Path) -> dict[str, float]:
+    config = read_json_object(config_path)
     parameters: dict[str, float] = {}
     for name in PARAMETER_OFFSETS:
         if name not in config:
-            raise ValueError(f"配置缺少 {name}。")
+            raise ConfigError(f"配置缺少 {name}。")
         value = config[name]
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"{name} 必须是数字。")
-        parameters[name] = float(value)
+            raise ConfigError(f"{name} 必须是数字。")
+        parameters[name] = f32(float(value), name)
     validate_parameters(parameters)
     return parameters
 
 
-def build_patch_region(parameters: dict[str, float]) -> bytes:
+def build_region(parameters: dict[str, float]) -> bytes:
     region = bytearray(PATCH_TEMPLATE)
     for name, offset in PARAMETER_OFFSETS.items():
         struct.pack_into("<f", region, offset, parameters[name])
     region.extend(b"\xCC" * (FUNCTION_SIZE - len(region)))
     if len(region) != FUNCTION_SIZE:
-        raise AssertionError("内部错误：补丁区域大小不正确。")
-    state, decoded = identify_function(region)
+        raise VerificationError("内部错误：生产力替换函数长度错误。")
+    state, decoded = identify(bytes(region))
     if state != "patched" or decoded is None:
-        raise AssertionError("内部错误：生成的补丁未通过自检。")
+        raise VerificationError("内部错误：生产力替换函数自检失败。")
     return bytes(region)
 
 
-def default_exe_path(script_dir: Path) -> Path:
-    same_directory = script_dir / EXE_NAME
-    parent_directory = script_dir.parent / EXE_NAME
-    if same_directory.exists() or not parent_directory.exists():
-        return same_directory
-    return parent_directory
+def formula_lines(parameters: dict[str, float]) -> tuple[str, str]:
+    normal = (
+        "普通公式：P=max({minimum_productivity:g}, "
+        "(H*{happiness_weight:g}+S*{satiety_weight:g}+V*{health_weight:g}"
+        "+({base_offset:g}))*({loyalty_base:g}+L*{loyalty_weight:g}))"
+    ).format(**parameters)
+    special = (
+        "特殊 0x4C：P=max({minimum_productivity:g}, "
+        "H*{special_happiness_weight:g}+{special_base:g})"
+    ).format(**parameters)
+    return normal, special
 
 
-def print_formula(parameters: dict[str, float]) -> None:
-    print("普通工作场所公式：")
-    print(
-        "  P = max({minimum_productivity:g}, "
-        "(H*{happiness_weight:g} + S*{satiety_weight:g} + "
-        "V*{health_weight:g} + ({base_offset:g})) * "
-        "({loyalty_base:g} + L*{loyalty_weight:g}))".format(**parameters)
-    )
-    print("特殊类型 0x4C 工作场所公式：")
-    print(
-        "  P = max({minimum_productivity:g}, "
-        "H*{special_happiness_weight:g} + {special_base:g})".format(
-            **parameters
-        )
-    )
-
-
-def describe(data: bytes) -> None:
-    function_offset, state, parameters = verify_build(data)
-    print("状态：" + ("原版生产力函数" if state == "original" else "已应用生产力补丁"))
-    print(f"函数 VA：0x{FUNCTION_VA:X}")
-    print(f"函数文件偏移：0x{function_offset:X}")
-    print(f"函数区域 SHA256：{sha256(data[function_offset:function_offset + FUNCTION_SIZE])}")
-    print(f"EXE SHA256：{sha256(data)}")
+def status_builder(image: PEImage, config_path: Path) -> PatchStatus:
+    state, parameters, function = verify(image)
     effective = DEFAULT_PARAMETERS if parameters is None else parameters
-    print("参数：")
-    for name in PARAMETER_OFFSETS:
-        print(f"  {name} = {effective[name]:.9g}")
-    print_formula(effective)
-
-
-def patch(exe_path: Path, config_path: Path, dry_run: bool) -> None:
-    before = exe_path.read_bytes()
-    function_offset, state, _ = verify_build(before)
-    parameters = parse_config(config_path)
-    patch_region = build_patch_region(parameters)
-
-    after = bytearray(before)
-    after[function_offset : function_offset + FUNCTION_SIZE] = patch_region
-    _, after_state, after_parameters = verify_build(after)
-    if after_state != "patched" or after_parameters is None:
-        raise AssertionError("内部错误：写入后的补丁状态不正确。")
-
-    allowed = set(range(function_offset, function_offset + FUNCTION_SIZE))
-    changed = {
-        index
-        for index, (old, new) in enumerate(zip(before, after))
-        if old != new
-    }
-    unexpected = changed - allowed
-    if unexpected:
-        raise AssertionError(
-            f"内部审计失败，出现意外修改：{sorted(unexpected)[:8]}"
+    label = "原版生产力函数" if state == "original" else "已应用生产力公式补丁"
+    lines = [
+        f"函数：0x{FUNCTION_VA:X}，大小 0x{FUNCTION_SIZE:X}",
+        f"函数 SHA256：{sha256(function)}",
+    ]
+    lines.extend(f"{name} = {effective[name]:.9g}" for name in PARAMETER_OFFSETS)
+    lines.extend(formula_lines(effective))
+    try:
+        configured = load_parameters(config_path)
+        lines.append(
+            f"配置目标 minimum_productivity：{configured['minimum_productivity']:.9g}"
         )
-
-    print("写入参数：")
-    for name in PARAMETER_OFFSETS:
-        print(f"  {name} = {after_parameters[name]:.9g}")
-    print_formula(after_parameters)
-    print(f"修改前状态：{state}")
-    print(f"本次实际改变字节数：{len(changed)}")
-    print(f"修改前 SHA256：{sha256(before)}")
-    print(f"修改后 SHA256：{sha256(after)}")
-    if dry_run:
-        print("DRY-RUN：未写入文件。")
-        return
-
-    backup_path = exe_path.with_name(exe_path.name + BACKUP_SUFFIX)
-    # if not backup_path.exists():
-    #     if state != "original":
-    #         raise RuntimeError(
-    #             "当前 EXE 已有生产力补丁，但找不到原版生产力备份；"
-    #             "为避免创建无效备份，已拒绝写入。"
-    #         )
-    #     shutil.copy2(exe_path, backup_path)
-    #     print(f"已创建备份：{backup_path}")
-    if not backup_path.exists():
-        if state == "original":
-            shutil.copy2(exe_path, backup_path)
-            print(f"已创建原版备份：{backup_path}")
-        else:
-            print(
-                "警告：当前 EXE 已有生产力补丁，但不存在原版备份。"
-                "将直接更新补丁参数，本脚本将无法通过 --restore 恢复原版。"
-            )
-    else:
-        backup = backup_path.read_bytes()
-        _, backup_state, _ = verify_build(backup)
-        if backup_state != "original":
-            raise ValueError("现有生产力备份不是原版函数；拒绝覆盖或使用该备份。")
-        print(f"保留现有备份：{backup_path}")
-
-    temporary = exe_path.with_name(exe_path.name + ".productivity.tmp")
-    temporary.write_bytes(after)
-    temporary.replace(exe_path)
-    print(f"已修改：{exe_path}")
+    except ConfigError as exc:
+        lines.append(f"配置状态：不可用（{exc}）")
+    return PatchStatus(state, label, tuple(lines))
 
 
-def restore(exe_path: Path) -> None:
-    backup_path = exe_path.with_name(exe_path.name + BACKUP_SUFFIX)
-    if not backup_path.exists():
-        raise FileNotFoundError(f"找不到备份：{backup_path}")
-    backup = backup_path.read_bytes()
-    _, backup_state, _ = verify_build(backup)
-    if backup_state != "original":
-        raise ValueError("备份中的生产力函数不是已知原版；拒绝恢复。")
-    shutil.copy2(backup_path, exe_path)
-    print(f"已从备份恢复：{exe_path}")
-    print(f"SHA256：{sha256(backup)}")
-
-
-def main() -> None:
-    script_dir = Path(__file__).resolve().parent
-    # 回退两个文件夹
-    script_dir = script_dir.parent.parent
-    parser = argparse.ArgumentParser(
-        description="修改 2026-06-10 版 SOVIET64.exe 的公民生产力公式参数。"
+def plan_builder(image: PEImage, config_path: Path) -> PatchPlan:
+    state, _, _ = verify(image)
+    parameters = load_parameters(config_path)
+    region = build_region(parameters)
+    after = bytearray(image.data)
+    offset = image.va_to_offset(FUNCTION_VA, FUNCTION_SIZE)
+    after[offset : offset + FUNCTION_SIZE] = region
+    after_state, decoded, _ = verify(PEImage(bytes(after)))
+    if after_state != "patched" or decoded is None:
+        raise VerificationError("内部错误：生产力补丁生成后无法识别。")
+    summary = [f"{name}：{decoded[name]:.9g}" for name in PARAMETER_OFFSETS]
+    summary.extend(formula_lines(decoded))
+    return PatchPlan(
+        after=bytes(after),
+        owned_ranges=owned_ranges(image),
+        source_state=state,
+        summary=tuple(summary),
     )
-    parser.add_argument(
-        "--exe",
-        type=Path,
-        default=default_exe_path(script_dir),
-        help="SOVIET64.exe 路径",
-    )
-    parser.add_argument(
-        "--config",
-        type=Path,
-        default=script_dir / "productivity_config.json",
-        help="JSON 配置路径",
-    )
-    action = parser.add_mutually_exclusive_group(required=True)
-    action.add_argument("--status", action="store_true", help="只检查当前状态")
-    action.add_argument("--dry-run", action="store_true", help="演算和审计，但不写入")
-    action.add_argument("--apply", action="store_true", help="备份后应用补丁")
-    action.add_argument("--restore", action="store_true", help="从生产力备份恢复")
-    args = parser.parse_args()
 
-    if args.restore:
-        restore(args.exe)
-    elif args.status:
-        describe(args.exe.read_bytes())
-    else:
-        patch(args.exe, args.config, dry_run=args.dry_run)
+
+def main() -> int:
+    return run_patcher(
+        patch_id=PATCH_ID,
+        patch_name=PATCH_NAME,
+        description="替换当前构建中的公民生产力函数并使用 JSON 参数表。",
+        script_file=__file__,
+        config_name=CONFIG_NAME,
+        status_builder=status_builder,
+        plan_builder=plan_builder,
+        range_builder=owned_ranges,
+    )
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

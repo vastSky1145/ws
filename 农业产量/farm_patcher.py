@@ -1,241 +1,260 @@
-#!/usr/bin/env python3
-"""
-Farm Patcher — SOVIET64.exe 农田生长 + 收获速度修改
-====================================================
+from __future__ import annotations
 
-策略:
-  growth  — 直接修改 .rdata 常量 rate_0.019 (1引用, 仅影响农田)
-  harvest — 蹦床钩子 mulss xmm10,xmm6 (共享常量 100+ 引用, 不可直接改)
-
-用法:
-  py farm_patcher.py inspect
-  py farm_patcher.py patch
-  py farm_patcher.py restore
-"""
-import json, struct, sys, shutil
+import math
+import struct
+import sys
 from pathlib import Path
 
-EXE = Path("SOVIET64.exe")
-BACKUP = Path("SOVIET64.exe.farm.bak")
-CONFIG_FILE = Path("farm_config.json")
 
-IMAGE_BASE = 0x140000000
-RDATA_VA = 0x14086C000
-RDATA_RAW = 0x86A800
-TEXT_VA = 0x140001000
-TEXT_RAW = 0x400
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR.parent))
 
-# ============================================================
-# 补丁入口定义
-# ============================================================
-
-PATCH_ENTRIES = {
-    "growth": {
-        "desc": "农田生长速度 (基于 rate_0.019 常量)",
-        "type": "rdata_float",
-        "va": 0x140909B80,
-        "raw": 0x908380,
-        "default": 10.0,
-    },
-    "harvest": {
-        "desc": "农田收获速度 (蹦床: mulss xmm10,xmm6)",
-        "type": "trampoline",
-        "hook_rva": 0x16EA68,
-        "trampoline_rva": 0x86B303,
-        "return_rva": 0x16EA6D,
-        "original_bytes": bytes([0xF3, 0x44, 0x0F, 0x59, 0xD6]),
-        "default": 3.0,
-    },
-}
-
-DEFAULT_CONFIG = {
-    "growth_multiplier": 10.0,
-    "harvest_multiplier": 3.0,
-    "description": "农田生长/收获速度倍率。1.0 = 原始值。",
-}
+from _common.patcher_core import (  # noqa: E402
+    ConfigError,
+    OwnedRange,
+    PEImage,
+    PatchPlan,
+    PatchStatus,
+    VerificationError,
+    assert_bytes,
+    config_number,
+    f32,
+    put_bytes,
+    put_f32,
+    read_json_object,
+    rip_target,
+    run_patcher,
+    set_rip_target,
+)
 
 
-# ============================================================
-# 工具函数
-# ============================================================
+PATCH_ID = "farm"
+PATCH_NAME = "农田生长与收获速度"
+CONFIG_NAME = "farm_config.json"
 
-def rva2raw(rva):
-    return TEXT_RAW + (rva - (TEXT_VA - IMAGE_BASE))
+GROWTH_FUNCTION_VA = 0x14040E7E0
+GROWTH_FUNCTION_PREFIX = bytes.fromhex(
+    "48 8B C4 48 89 58 08 57 48 81 EC 90 00 00 00 0F"
+)
+GROWTH_LOAD_VA = 0x14040E85E
+GROWTH_LOAD_PREFIX = bytes.fromhex("F3 0F 10 35")
+GROWTH_CONSTANT_VA = 0x140909BC0
+ORIGINAL_GROWTH_RATE = struct.unpack("<f", bytes.fromhex("E3 A5 9B 3C"))[0]
 
-def write_jmp_rel32(buf, offset, target_va, source_va):
-    disp = target_va - (source_va + 5)
-    buf[offset] = 0xE9
-    buf[offset + 1:offset + 5] = struct.pack("<i", disp)
-
-def read_config():
-    if not CONFIG_FILE.exists():
-        CONFIG_FILE.write_text(json.dumps(DEFAULT_CONFIG, indent=2, ensure_ascii=False), encoding="utf-8")
-    return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-
-def read_val_raw(path, raw_off):
-    with open(path, "rb") as f:
-        f.seek(raw_off)
-        return struct.unpack("<f", f.read(4))[0]
-
-
-# ============================================================
-# 生长: .rdata 常量直接修改
-# ============================================================
-
-def growth_get_status(data):
-    entry = PATCH_ENTRIES["growth"]
-    raw = entry["raw"]
-    if raw + 4 > len(data):
-        return "unknown"
-    cur = struct.unpack("<f", data[raw:raw + 4])[0]
-    if not BACKUP.exists():
-        return "vanilla"
-    base = read_val_raw(BACKUP, raw)
-    return "patched" if abs(cur - base) > 0.000001 else "vanilla"
-
-def growth_inspect(cfg):
-    entry = PATCH_ENTRIES["growth"]
-    mult = cfg.get("growth_multiplier", entry["default"])
-    cur_val = read_val_raw(EXE, entry["raw"])
-    status = "vanilla"
-    base_str = ""
-    if BACKUP.exists():
-        base_val = read_val_raw(BACKUP, entry["raw"])
-        status = "patched" if abs(cur_val - base_val) > 0.000001 else "vanilla"
-        base_str = f"  vanilla={base_val:.8f}"
-    print(f"  growth  : VA=0x{entry['va']:09X}  rate={cur_val:.8f}  [{status}]  目标={mult}x{base_str}")
-
-def growth_patch(cfg, data):
-    entry = PATCH_ENTRIES["growth"]
-    mult = cfg.get("growth_multiplier", entry["default"])
-    if mult <= 0:
-        raise ValueError("growth_multiplier must be > 0")
-    base_val = read_val_raw(BACKUP, entry["raw"]) if BACKUP.exists() else struct.unpack("<f", data[entry["raw"]:entry["raw"] + 4])[0]
-    new_val = base_val * mult
-    data[entry["raw"]:entry["raw"] + 4] = struct.pack("<f", new_val)
-    print(f"  [GROWTH]  {base_val:.8f} -> {new_val:.8f}  (x{mult})")
-
-def growth_force_vanilla(data):
-    """Unconditionally write the base value (or 0.019 if no backup)."""
-    entry = PATCH_ENTRIES["growth"]
-    base = 0.019
-    if BACKUP.exists():
-        base = read_val_raw(BACKUP, entry["raw"])
-    data[entry["raw"]:entry["raw"] + 4] = struct.pack("<f", base)
+# Current harvest formula:
+#   divss xmm6,xmm8
+#   mulss xmm6,[0.5]       <- redirect only this read
+#   divss xmm12,[...]
+#   movaps xmm10,xmm12
+#   mulss xmm10,xmm6
+HARVEST_CONTEXT_BEFORE_VA = 0x14016EAB5
+HARVEST_CONTEXT_BEFORE = bytes.fromhex(
+    "F3 44 0F 10 86 30 0E 00 00 F3 41 0F 5E F0"
+)
+HARVEST_FACTOR_INSTRUCTION_VA = 0x14016EAC3
+HARVEST_FACTOR_PREFIX = bytes.fromhex("F3 0F 59 35")
+HARVEST_CONTEXT_AFTER_VA = 0x14016EACB
+HARVEST_CONTEXT_AFTER = bytes.fromhex(
+    "F3 44 0F 5E 25 A4 BF 79 00 45 0F 28 D4 F3 44 0F 59 D6"
+)
+ORIGINAL_HARVEST_FACTOR_VA = 0x140909DDC
+ORIGINAL_HARVEST_FACTOR = 0.5
+DEDICATED_HARVEST_FACTOR_VA = 0x140991CD0
+DEDICATED_SLOT_SIZE = 0x10
+DEDICATED_MARKER = b"FARMHv3" + b"\x00" * 5
 
 
-# ============================================================
-# 收获: 蹦床 (trampoline)
-# ============================================================
-
-def harvest_get_status(data):
-    entry = PATCH_ENTRIES["harvest"]
-    hook_raw = rva2raw(entry["hook_rva"])
-    tramp_raw = rva2raw(entry["trampoline_rva"])
-    if hook_raw + 5 > len(data) or tramp_raw + 5 > len(data):
-        return "unknown"
-    is_hooked = data[hook_raw] == 0xE9
-    tramp_zero = all(b == 0 for b in data[tramp_raw:tramp_raw + 5])
-    if is_hooked and not tramp_zero:
-        return "patched"
-    if is_hooked and tramp_zero:
-        return "partial"
-    return "vanilla"
-
-def harvest_build_trampoline(rate):
-    tramp = bytearray(23)
-    entry = PATCH_ENTRIES["harvest"]
-    tramp_va = IMAGE_BASE + entry["trampoline_rva"]
-    tramp[0:5] = entry["original_bytes"]
-    tramp[5:14] = bytes([0xF3, 0x44, 0x0F, 0x59, 0x1D, 0x05, 0x00, 0x00, 0x00])
-    write_jmp_rel32(tramp, 14, IMAGE_BASE + entry["return_rva"], tramp_va + 14)
-    tramp[19:23] = struct.pack("<f", float(rate))
-    return bytes(tramp)
-
-def harvest_inspect(cfg):
-    entry = PATCH_ENTRIES["harvest"]
-    mult = cfg.get("harvest_multiplier", entry["default"])
-    data = bytearray(EXE.read_bytes())
-    status = harvest_get_status(data)
-    print(f"  harvest : hook@0x{entry['hook_rva']:06X} -> tramp@0x{entry['trampoline_rva']:06X}  [{status}]  目标={mult}x")
-    if status == "patched":
-        tramp_raw = rva2raw(entry["trampoline_rva"])
-        rate = struct.unpack("<f", data[tramp_raw + 19:tramp_raw + 23])[0]
-        print(f"            current rate={rate:.6f}")
-
-def harvest_patch(cfg, data):
-    entry = PATCH_ENTRIES["harvest"]
-    mult = cfg.get("harvest_multiplier", entry["default"])
-    if mult <= 0:
-        raise ValueError("harvest_multiplier must be > 0")
-    trampoline = harvest_build_trampoline(float(mult))
-    tramp_raw = rva2raw(entry["trampoline_rva"])
-    data[tramp_raw:tramp_raw + len(trampoline)] = trampoline
-    hook_raw = rva2raw(entry["hook_rva"])
-    write_jmp_rel32(data, hook_raw, IMAGE_BASE + entry["trampoline_rva"], IMAGE_BASE + entry["hook_rva"])
-    print(f"  [HARVEST] hook@0x{entry['hook_rva']:06X} -> tramp@0x{entry['trampoline_rva']:06X}  (x{mult})")
-
-def harvest_force_vanilla(data):
-    entry = PATCH_ENTRIES["harvest"]
-    hook_raw = rva2raw(entry["hook_rva"])
-    data[hook_raw:hook_raw + 5] = entry["original_bytes"]
-    tramp_raw = rva2raw(entry["trampoline_rva"])
-    data[tramp_raw:tramp_raw + 23] = bytes(23)
+def slot_bytes(factor: float) -> bytes:
+    result = struct.pack("<f", factor) + DEDICATED_MARKER
+    if len(result) != DEDICATED_SLOT_SIZE:
+        raise VerificationError("内部错误：农业收获专用槽长度不正确。")
+    return result
 
 
-# ============================================================
-# 命令
-# ============================================================
+def owned_ranges(image: PEImage) -> tuple[OwnedRange, ...]:
+    return (
+        OwnedRange(
+            "农田生长唯一 0.019 常量",
+            image.va_to_offset(GROWTH_CONSTANT_VA, 4),
+            4,
+        ),
+        OwnedRange(
+            "农田收获 0.5 MULSS RIP 位移",
+            image.va_to_offset(HARVEST_FACTOR_INSTRUCTION_VA + 4, 4),
+            4,
+        ),
+        OwnedRange(
+            "农田收获专用倍率槽",
+            image.va_to_offset(DEDICATED_HARVEST_FACTOR_VA, DEDICATED_SLOT_SIZE),
+            DEDICATED_SLOT_SIZE,
+        ),
+    )
 
-def cmd_inspect():
-    cfg = read_config()
-    if not EXE.exists():
-        print(f"[ERROR] {EXE} not found"); return 1
-    print(f"=== Farm Patcher 状态 ===")
-    growth_inspect(cfg)
-    harvest_inspect(cfg)
-    if BACKUP.exists():
-        print(f"  backup : {BACKUP} ({BACKUP.stat().st_size} bytes)")
 
-def cmd_patch():
-    cfg = read_config()
-    if not EXE.exists():
-        print(f"[ERROR] {EXE} not found"); return 1
+def verify(image: PEImage) -> tuple[str, float, int, float]:
+    assert_bytes(image, GROWTH_FUNCTION_VA, GROWTH_FUNCTION_PREFIX, "农田生长函数")
+    assert_bytes(image, GROWTH_LOAD_VA, GROWTH_LOAD_PREFIX, "农田生长常量读取")
+    if rip_target(image, GROWTH_LOAD_VA) != GROWTH_CONSTANT_VA:
+        raise VerificationError("农田生长读取点不再指向已确认的唯一 0.019 常量。")
+    assert_bytes(
+        image,
+        HARVEST_CONTEXT_BEFORE_VA,
+        HARVEST_CONTEXT_BEFORE,
+        "农田收获公式前部",
+    )
+    assert_bytes(
+        image,
+        HARVEST_FACTOR_INSTRUCTION_VA,
+        HARVEST_FACTOR_PREFIX,
+        "农田收获 0.5 MULSS ",
+    )
+    assert_bytes(
+        image,
+        HARVEST_CONTEXT_AFTER_VA,
+        HARVEST_CONTEXT_AFTER,
+        "农田收获公式后部",
+    )
+    if image.read(ORIGINAL_HARVEST_FACTOR_VA, 4) != struct.pack(
+        "<f", ORIGINAL_HARVEST_FACTOR
+    ):
+        raise VerificationError("农田收获原版 0.5 常量不匹配。")
 
-    data = bytearray(EXE.read_bytes())
-
-    if not BACKUP.exists():
-        shutil.copy2(EXE, BACKUP)
-        print(f"[BACKUP] {BACKUP}")
-
-    growth_patch(cfg, data)
-    harvest_patch(cfg, data)
-
-    EXE.write_bytes(bytes(data))
-    print(f"[DONE] 补丁已写入 {EXE}")
-
-def cmd_restore():
-    if not BACKUP.exists():
-        print("[ERROR] No backup found"); return 1
-    shutil.copy2(BACKUP, EXE)
-    print(f"[RESTORE] Restored from {BACKUP}")
-
-def main():
-    if len(sys.argv) < 2:
-        print("Usage: py farm_patcher.py <inspect|patch|restore>")
-        return 1
-    if not EXE.exists():
-        print(f"[ERROR] {EXE} not found. Run from game directory.")
-        return 1
-    cmd = sys.argv[1].lower()
-    if cmd == "inspect":
-        return cmd_inspect()
-    elif cmd == "patch":
-        return cmd_patch()
-    elif cmd == "restore":
-        return cmd_restore()
+    growth = image.f32(GROWTH_CONSTANT_VA)
+    target = rip_target(image, HARVEST_FACTOR_INSTRUCTION_VA)
+    if target not in (ORIGINAL_HARVEST_FACTOR_VA, DEDICATED_HARVEST_FACTOR_VA):
+        raise VerificationError(
+            f"农田收获倍率读取已指向未知地址 0x{target:X}。"
+        )
+    slot = image.read(DEDICATED_HARVEST_FACTOR_VA, DEDICATED_SLOT_SIZE)
+    factor = struct.unpack_from("<f", slot)[0]
+    if (
+        image.read(GROWTH_CONSTANT_VA, 4) == struct.pack("<f", ORIGINAL_GROWTH_RATE)
+        and target == ORIGINAL_HARVEST_FACTOR_VA
+        and slot == b"\x00" * DEDICATED_SLOT_SIZE
+    ):
+        state = "original"
+    elif (
+        target == DEDICATED_HARVEST_FACTOR_VA
+        and slot[4:] == DEDICATED_MARKER
+        and math.isfinite(growth)
+        and growth > 0.0
+        and math.isfinite(factor)
+        and factor > 0.0
+    ):
+        state = "patched"
     else:
-        print(f"[ERROR] Unknown: {cmd}"); return 1
+        state = "unknown"
+    return state, growth, target, factor
+
+
+def load_multipliers(config_path: Path) -> tuple[float, float]:
+    config = read_json_object(config_path)
+    growth = config_number(
+        config,
+        "growth_multiplier",
+        minimum=0.0,
+        minimum_inclusive=False,
+        maximum=1_000_000_000.0,
+    )
+    harvest = config_number(
+        config,
+        "harvest_multiplier",
+        minimum=0.0,
+        minimum_inclusive=False,
+        maximum=1_000_000_000.0,
+    )
+    return growth, harvest
+
+
+def calculated_values(config_path: Path) -> tuple[float, float, float, float]:
+    growth_multiplier, harvest_multiplier = load_multipliers(config_path)
+    growth_rate = f32(
+        ORIGINAL_GROWTH_RATE * growth_multiplier,
+        "growth_multiplier 生成的生长速率",
+    )
+    harvest_factor = f32(
+        ORIGINAL_HARVEST_FACTOR * harvest_multiplier,
+        "harvest_multiplier 生成的收获倍率",
+    )
+    if growth_rate <= 0.0 or harvest_factor <= 0.0:
+        raise ConfigError("农业倍率生成的 float32 必须大于 0。")
+    return growth_multiplier, harvest_multiplier, growth_rate, harvest_factor
+
+
+def status_builder(image: PEImage, config_path: Path) -> PatchStatus:
+    state, growth, target, factor = verify(image)
+    label = {
+        "original": "原版农业生长与收获速率",
+        "patched": "已启用农业生长与收获倍率",
+        "unknown": "未知或部分状态",
+    }[state]
+    current_harvest_factor = (
+        ORIGINAL_HARVEST_FACTOR if state == "original" else factor
+    )
+    lines = [
+        f"生长常量：0x{GROWTH_CONSTANT_VA:X} = {growth:.9g}",
+        f"当前生长倍率：{growth / ORIGINAL_GROWTH_RATE:.9g}x",
+        f"收获倍率读取：0x{HARVEST_FACTOR_INSTRUCTION_VA:X} -> 0x{target:X}",
+        f"当前收获倍率：{current_harvest_factor / ORIGINAL_HARVEST_FACTOR:.9g}x",
+        "收获实现：RIP 读取重定向（不使用代码洞或蹦床）",
+    ]
+    try:
+        gm, hm, growth_rate, harvest_factor = calculated_values(config_path)
+        lines.append(
+            f"配置目标：生长 {gm:.9g}x -> {growth_rate:.9g}，"
+            f"收获 {hm:.9g}x -> {harvest_factor:.9g}"
+        )
+    except ConfigError as exc:
+        lines.append(f"配置状态：不可用（{exc}）")
+    return PatchStatus(state, label, tuple(lines))
+
+
+def plan_builder(image: PEImage, config_path: Path) -> PatchPlan:
+    state, _, _, _ = verify(image)
+    if state not in ("original", "patched"):
+        raise VerificationError("农业补丁处于未知或部分状态，拒绝覆盖。")
+    gm, hm, growth_rate, harvest_factor = calculated_values(config_path)
+    after = bytearray(image.data)
+    put_f32(after, image, GROWTH_CONSTANT_VA, growth_rate)
+    set_rip_target(
+        after,
+        image,
+        HARVEST_FACTOR_INSTRUCTION_VA,
+        DEDICATED_HARVEST_FACTOR_VA,
+    )
+    put_bytes(
+        after,
+        image,
+        DEDICATED_HARVEST_FACTOR_VA,
+        slot_bytes(harvest_factor),
+    )
+    after_state, after_growth, _, after_factor = verify(PEImage(bytes(after)))
+    if after_state != "patched":
+        raise VerificationError("内部错误：农业补丁生成后无法识别。")
+    return PatchPlan(
+        after=bytes(after),
+        owned_ranges=owned_ranges(image),
+        source_state=state,
+        summary=(
+            f"生长倍率：{gm:.9g}x（{after_growth:.9g}）",
+            f"收获倍率：{hm:.9g}x（专用 0.5 系数变为 {after_factor:.9g}）",
+            "不再使用旧 raw 偏移 0x908380，也不写入任何代码洞。",
+        ),
+    )
+
+
+def main() -> int:
+    return run_patcher(
+        patch_id=PATCH_ID,
+        patch_name=PATCH_NAME,
+        description="修改当前构建的农田生长速率和收获产出速度倍率。",
+        script_file=__file__,
+        config_name=CONFIG_NAME,
+        status_builder=status_builder,
+        plan_builder=plan_builder,
+        range_builder=owned_ranges,
+    )
+
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
