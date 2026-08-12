@@ -1,6 +1,6 @@
 # Soviet Republic EXE 补丁脚本
 
-适用游戏构建：Steam `buildid 23935965`。检查日期：2026-08-11。
+适用游戏构建：Steam `buildid 23935965`。检查日期：2026-08-12。
 
 ## 目录约定
 
@@ -55,6 +55,7 @@ python patcher.py restore
 | 车辆加速度 | `vehicle_acceleration_patcher.py` | `vehicle_acceleration_config.json` |
 | 道路耗油量 | `road_fuel_patcher.py` | `road_fuel_config.json` |
 | 道路限速 | `road_speed_patcher.py` | `road_speed_config.json` |
+| 广播电视 | `broadcast_tv_stability_patcher.py` | `broadcast_tv_stability_config.json` |
 
 道路油耗的旧路径 `生产力\road_fuel_patcher.py` 仅作为转发兼容入口保留。
 
@@ -90,4 +91,3 @@ SOVIET64.exe.<patch-id>.state.json
 - `全局卸货-失败`
 - `海关卸货-失败`
 - `海关卸货2-失败`
-

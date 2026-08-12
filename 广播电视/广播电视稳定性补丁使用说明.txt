@@ -1,0 +1,98 @@
+广播电视稳定性补丁
+====================
+
+适用构建
+--------
+Steam build 23935965 / PE 时间戳 0x6A3EB6AD。
+脚本会验证文件大小、PE 节布局、目标函数及常量签名；版本不符时拒绝写入。
+
+解决的问题
+----------
+原版把主持人有效产能 M 直接当作 float32 循环次数，并使用没有边界的
+听众率递推。极高生产力会造成数十万/数百万次循环，递推还会震荡、
+溢出并产生 -nan(ind)。
+
+补丁后的规则
+------------
+1. 实际轮数 = ceil(min(M, 建筑的 $PROFESORS_NEEDED,
+   absolute_max_host_rounds))。
+2. 无主持人、无普通员工、无效指针、非正输入或 NaN：听众率为 0%。
+3. 每轮系数 g >= 1 或为正无穷：听众率直接安全饱和为 100%。
+4. 0 < g < 1：保留原版单精度逐轮递推，正常生产力下数值不变。
+5. 最终听众率严格保持在 0..100；节目滑块和居民教育逻辑不修改。
+
+配置
+----
+broadcast_tv_stability_config.json：
+
+  absolute_max_host_rounds
+
+这是全局绝对保险上限，默认 256。每座建筑仍优先受自己的
+$PROFESORS_NEEDED 限制：标准广播 50、标准电视 70、DLC 小型台站 25。
+允许配置 1..4096；正常情况下不建议低于 70。
+
+文件定位
+--------
+脚本默认位于：
+
+  <游戏目录>\脚本\广播电视\broadcast_tv_stability_patcher.py
+
+因此自动把脚本目录的爷爷目录识别为游戏目录，并定位：
+
+  <游戏目录>\SOVIET64.exe
+
+常用命令
+--------
+请在完全退出游戏后执行 apply 或 restore。
+
+查看状态：
+
+  python broadcast_tv_stability_patcher.py status
+
+只演算、不写入：
+
+  python broadcast_tv_stability_patcher.py dry-run
+
+安装或按新配置更新：
+
+  python broadcast_tv_stability_patcher.py apply
+
+只恢复本补丁拥有的三段字节：
+
+  python broadcast_tv_stability_patcher.py restore
+
+演算恢复但不写入：
+
+  python broadcast_tv_stability_patcher.py restore --dry-run
+
+备份与共存
+----------
+叶函数使用 .text 节已有的磁盘填充区。补丁同时把 .text VirtualSize
+扩展到原有 RawSize，确保该区域被明确映射为可执行内存；文件大小、
+节地址和后续节布局均不改变。
+
+首次写入会使用脚本套件的共享完整备份：
+
+  SOVIET64.exe.script-suite.bak
+
+并建立本补丁的局部恢复状态：
+
+  SOVIET64.exe.broadcast-tv-stability.state.json
+
+restore 只恢复本补丁拥有的 .text VirtualSize、函数入口和 .text 末尾
+叶函数三段字节，不覆盖生产力、车辆加速度、道路限速、油耗、步行距离
+等其他补丁。
+
+计算器
+------
+广播机制计算器.py 已同步模拟补丁的 float32、有界 M 和高生产力饱和行为。
+例如标准广播站在 10000% 生产力时：
+
+  python 广播机制计算器.py ^
+    --kind radio ^
+    --staff-effective 10000 ^
+    --hosts-effective 5000 ^
+    --staff-capacity 100 ^
+    --host-capacity 50
+
+预期听众率为 100%，节目滑块仍按完整强度计算。
