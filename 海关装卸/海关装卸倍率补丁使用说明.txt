@@ -1,0 +1,88 @@
+海关装卸倍率完整生效补丁
+==========================
+
+适用构建
+--------
+Steam build 23935965（PE 时间戳 0x6A3EB6AD）。
+
+用途
+----
+游戏能够读取海关 INI 中的：
+
+    $VEHICLE_LOADING_FACTOR
+    $VEHICLE_UNLOADING_FACTOR
+
+实际货物搬运也会使用这些字段。但是，$TYPE_CUSTOMHOUSE 还有两条固定速率的
+边境结算/放行旁路，原版只执行：
+
+    progress += PowerTime(0.001)
+
+因此即使 INI 写成 9999，车辆总停留时间仍可能几乎不变。
+
+本补丁把两条旁路改为：
+
+    progress += PowerTime(0.001)
+                * min(有效的 $VEHICLE_UNLOADING_FACTOR, 配置安全上限)
+
+NaN、零和负倍率按 1.0 处理；正无穷和过大有限值限制到安全上限。
+0～1 之间的正倍率仍然保留，可用于主动减慢放行速度。
+默认安全上限为 10000，因此当前 INI 的 9999 会完整生效。
+
+本补丁覆盖铁路编组旁路以及通用/集装箱旁路。空港海关也属于
+$TYPE_CUSTOMHOUSE，所以同样覆盖。装货阶段原本已经使用
+$VEHICLE_LOADING_FACTOR，不另行改变。
+
+文件位置
+--------
+脚本默认以自身路径定位游戏：
+
+    SovietRepublic\脚本\海关装卸\customhouse_clearance_factor_patcher.py
+    SovietRepublic\SOVIET64.exe
+
+因此可以从任何当前工作目录启动，不需要把 py 文件复制到 EXE 旁边。
+
+使用方法
+--------
+请先完全退出游戏，再在 PowerShell 或 CMD 中执行：
+
+    python customhouse_clearance_factor_patcher.py status
+    python customhouse_clearance_factor_patcher.py dry-run
+    python customhouse_clearance_factor_patcher.py apply
+    python customhouse_clearance_factor_patcher.py restore
+
+命令含义：
+
+    status   只读检查版本、签名和当前状态
+    dry-run  完整生成并审计补丁，但不写任何文件
+    apply    创建/复用共享备份，保存局部恢复状态并原子写入
+    restore  只恢复本补丁拥有的字节，不覆盖其他补丁
+
+也可以在脚本目录之外运行，例如：
+
+    python "E:\SteamLibrary\steamapps\common\SovietRepublic\脚本\海关装卸\customhouse_clearance_factor_patcher.py" dry-run
+
+配置
+----
+customhouse_clearance_factor_config.json 中只有一个实际参数：
+
+    maximum_clearance_multiplier
+
+允许范围是 1..10000，默认 10000。修改配置后再次运行 apply 即可更新。
+
+安全性与共存
+------------
+补丁会验证当前构建、两条海关类型分流、固定计时调用、继续执行位置和所有
+代码间隙。任何签名不一致、部分安装或外部占用都会拒绝写入。
+
+它与“卸货”目录中的旧脚本作用不同：
+
+    卸货\customs_unloading_speed_patcher.py
+        修改实际货物转移路径中的海关基础倍率。
+
+    海关装卸\customhouse_clearance_factor_patcher.py
+        修复货物转移之外、原本忽略 INI 倍率的固定放行阶段。
+
+两者拥有范围不重叠，可以共存。本补丁也不依赖广播电视补丁。
+
+应用后仍可能存在车辆排队、寻路、入场/离场动画等时间；这些不属于
+装卸倍率或本次修复范围。

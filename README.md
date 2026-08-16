@@ -50,6 +50,7 @@ python patcher.py restore
 |---|---|---|
 | 农业产量 | `farm_patcher.py` | `farm_config.json` |
 | 卸货 | `customs_unloading_speed_patcher.py` | `customs_unloading_speed_config.json` |
+| 海关装卸 | `customhouse_clearance_factor_patcher.py` | `customhouse_clearance_factor_config.json` |
 | 步行距离 | `walking_limit_patcher.py` | `walking_limit_config.json` |
 | 生产力 | `productivity_patcher.py` | `productivity_config.json` |
 | 车辆加速度 | `vehicle_acceleration_patcher.py` | `vehicle_acceleration_config.json` |
